@@ -532,6 +532,20 @@ def test_proxy_prefix_and_export(t, no_proxy):
     assert t.proxy_export("nope") is None
 
 
+def test_auto_proxy_picks_the_fastest_live_one(t, monkeypatch):
+    speed = {"eu-1": None, "us-1": 0.8}
+    monkeypatch.setattr(t, "probe_proxy", lambda url: speed["eu-1" if "203.0.113.10" in url else "us-1"])
+    t._AUTO.update(t=0.0, name=None)
+    assert t.proxy_prefix("auto") == t.proxy_prefix("us-1")
+    speed.update({"eu-1": 0.3})
+    assert t.auto_proxy() == "us-1"                 # still cached
+    t._AUTO.update(t=0.0)
+    assert t.auto_proxy() == "eu-1"
+    speed.update({"eu-1": None, "us-1": None})
+    t._AUTO.update(t=0.0)
+    assert t.proxy_prefix("auto") == t.NO_PROXY_PREFIX
+
+
 def test_proxy_prefix_quotes_shell_characters(t):
     t.CFG["proxies"] = [{"name": "odd", "url": "http://u:p$a;ss@1.2.3.4:1"}]
     assert "'http://u:p$a;ss@1.2.3.4:1'" in t.proxy_prefix("odd")

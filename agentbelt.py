@@ -969,13 +969,46 @@ WIN_NO_PROXY = ("Remove-Item Env:HTTPS_PROXY, Env:HTTP_PROXY, Env:ALL_PROXY "
                 "-ErrorAction SilentlyContinue;")
 
 
+PROBE_URL = "https://api.anthropic.com/"     # any HTTP answer through the proxy = alive (404 here is fine)
+PROBE_TTL = 300                               # seconds a pick stays valid
+_AUTO: dict = {"t": 0.0, "name": None}
+
+
+def probe_proxy(url: str, timeout: float = 4.0) -> float | None:
+    """Seconds for an HTTPS answer through the proxy, None when it is dead."""
+    import subprocess
+    t = time.monotonic()
+    try:
+        r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-m", str(timeout), "-x", url, "-w", "%{http_code}",
+                            PROBE_URL], capture_output=True, text=True, timeout=timeout + 2)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return time.monotonic() - t if r.stdout.strip() not in ("", "000") else None
+
+
+def auto_proxy() -> str:
+    """The fastest live proxy from the config ("direct" when none answers); probed in parallel, kept PROBE_TTL s."""
+    if _AUTO["name"] and time.monotonic() - _AUTO["t"] < PROBE_TTL:
+        return _AUTO["name"]
+    from concurrent.futures import ThreadPoolExecutor
+    proxies = [p for p in CFG.get("proxies") or [] if p.get("url") and p.get("name")]
+    with ThreadPoolExecutor(max(1, len(proxies))) as pool:
+        times = list(pool.map(lambda p: probe_proxy(p["url"]), proxies))
+    alive = sorted((t, p["name"]) for t, p in zip(times, proxies) if t is not None)
+    _AUTO.update(t=time.monotonic(), name=alive[0][1] if alive else "direct")
+    return _AUTO["name"]
+
+
 def proxy_prefix(name: str) -> str | None:
-    """Env prefix that runs a command through a proxy from the local config ("direct" = none).
+    """Env prefix that runs a command through a proxy from the local config ("direct" = none,
+    "auto" = the fastest one that answers right now).
     Optional comma-separated "no_proxy" hosts are passed in both environment variable cases.
     An optional per-proxy "tz" value (an IANA time zone such as America/New_York) is passed
     along so the agent's local time follows the proxy's exit point; "direct" keeps the
     machine's own time zone. Windows runs commands in PowerShell, so the prefix sets $env:
     variables instead."""
+    if name == "auto":
+        name = auto_proxy()
     if name == "direct":
         return WIN_NO_PROXY if IS_WIN else NO_PROXY_PREFIX
     p = next((p for p in CFG.get("proxies") or [] if p.get("url") and p.get("name") == name), None)
@@ -1370,7 +1403,7 @@ def _save_network(new: dict, cfg: dict) -> str | None:
             name, url = str(px.get("name", "")).strip(), str(px.get("url", "")).strip()
             if not name and not url:
                 continue
-            if not name or name in seen or name == "direct":
+            if not name or name in seen or name in ("direct", "auto"):
                 return f"proxy name «{name}» is empty, taken or reserved"
             if "***" in url:  # untouched masked URL: keep the stored one
                 url = old.get(px.get("orig") or name, "")

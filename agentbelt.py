@@ -1061,7 +1061,7 @@ def probe_proxy(url: str, timeout: float = 4.0) -> float | None:
 
 def auto_proxy() -> str:
     """The fastest live proxy from the config ("direct" when none answers); probed in parallel, kept PROBE_TTL s."""
-    if _AUTO["name"] and time.monotonic() - _AUTO["t"] < PROBE_TTL:
+    if _AUTO["name"] and _AUTO["t"] and time.monotonic() - _AUTO["t"] < PROBE_TTL:  # t=0: no pick yet
         return _AUTO["name"]
     from concurrent.futures import ThreadPoolExecutor
     proxies = [p for p in CFG.get("proxies") or [] if p.get("url") and p.get("name")]

@@ -228,6 +228,77 @@ async def session_agent(session) -> dict | None:
     return None
 
 
+def _etime_seconds(etime: str) -> int:
+    """ps etime `[[dd-]hh:]mm:ss` -> seconds."""
+    days, _, rest = etime.strip().rpartition("-")
+    parts = [int(x) for x in rest.split(":") if x.isdigit()]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    h, m, s = parts[-3:]
+    return (int(days) if days.isdigit() else 0) * 86400 + h * 3600 + m * 60 + s
+
+
+def _codex_thread_for(cwd: str, started: float) -> str | None:
+    """Interactive Codex thread for a process started at `started` (unix time) in `cwd`:
+    the newest non-exec thread of that directory touched after the process started.
+    Codex 0.17x keeps the thread index in ~/.codex/state_*.sqlite."""
+    import sqlite3
+    dbs = sorted(glob.glob(os.path.join(CODEX_DIR, "state_*.sqlite")))
+    if not dbs or not cwd:
+        return None
+    try:
+        con = sqlite3.connect(f"file:{dbs[-1]}?mode=ro", uri=True, timeout=2)
+        try:
+            row = con.execute(
+                "SELECT id FROM threads WHERE cwd IN (?, ?) AND archived = 0 AND source != 'exec' "
+                "AND source NOT LIKE '{%subagent%' AND updated_at >= ? ORDER BY updated_at DESC LIMIT 1",
+                (cwd, os.path.realpath(cwd), int(started) - 5)).fetchone()
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001
+        return None
+    return row[0] if row else None
+
+
+async def codex_process_info(pid: str, cmd: str | None = None) -> dict:
+    """cwd and thread id of a running interactive codex: from `codex resume <id>` in argv,
+    else from the thread index by directory and start time."""
+    if cmd is None:
+        _, cmd = await run(["ps", "-o", "command=", "-p", str(pid)], timeout=3)
+    _, cw = await run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], timeout=3)
+    cwd = next((l[1:] for l in cw.splitlines() if l.startswith("n")), "")
+    m = re.search(r"\bresume\s+([0-9a-f]{8}-[0-9a-f-]{27,})", cmd or "")
+    sid = m.group(1) if m else None
+    if not sid:
+        _, et = await run(["ps", "-o", "etime=", "-p", str(pid)], timeout=3)
+        if et.strip():
+            sid = _codex_thread_for(cwd, time.time() - _etime_seconds(et))
+    return {"pid": int(pid), "cwd": cwd, "sid": sid}
+
+
+def _is_codex_cmd(cmd: str) -> bool:
+    words = cmd.split()
+    argv0 = os.path.basename(words[0]) if words else ""
+    return bool((argv0 == "codex" or re.search(r"/codex(\s|$)", cmd.split(" --")[0]))
+                and "app-server" not in cmd and words[1:2] != ["exec"])
+
+
+async def session_codex(session) -> dict | None:
+    """Interactive codex running in this pane (process on the pane's tty)."""
+    try:
+        tty = await session.async_get_variable("tty")
+    except Exception:  # noqa: BLE001
+        tty = None
+    if not tty:
+        return None
+    _, out = await run(["ps", "-t", tty.replace("/dev/", ""), "-o", "pid=,stat=,command="], timeout=3)
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and not parts[1].startswith("T") and _is_codex_cmd(parts[2]):
+            return await codex_process_info(parts[0], parts[2])
+    return None
+
+
 async def refresh_session(app, session_id: str | None):
     if not session_id:
         return
@@ -537,7 +608,7 @@ def agent_item(i: int) -> str:
 
 SCAN: dict[str, tuple[float, dict | None]] = {}
 SCAN_FILE = os.path.join(CONFIG_DIR, "scan-cache.json")
-SCAN_VERSION = 1  # Bump when scanner changes require reparsing unchanged files.
+SCAN_VERSION = 2  # Bump when scanner changes require reparsing unchanged files.
 # device, inode, read offset, mtime_ns, last complete name, unfinished line
 PI_NAMES: dict[str, tuple[int, int, int, int, str | None, bytes]] = {}
 SAFE_ID = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,126}[A-Za-z0-9])?$")
@@ -722,6 +793,10 @@ def _scan_codex(path: str) -> dict | None:
                 sid, cwd = p.get("id", ""), p.get("cwd", "")
                 source = p.get("source")
                 if isinstance(source, dict) and "subagent" in source:
+                    return None
+                # `codex exec` runs (scripts, reviews in temp dirs) are not sessions you resume:
+                # hundreds of them would bury the interactive ones, one "project" each
+                if source == "exec" or p.get("originator") == "codex_exec":
                     return None
         elif not first:
             if d.get("type") == "event_msg" and p.get("type") == "user_message":
@@ -940,12 +1015,10 @@ async def _active_agents() -> list:
         if len(parts) < 4:
             continue
         pid, tty, _stat, cmd = parts
-        argv0 = os.path.basename(cmd.split()[0]) if cmd.split() else ""
-        is_codex = argv0 == "codex" or re.search(r"/codex(\s|$)", cmd.split(" --")[0])
-        if is_codex and "app-server" not in cmd and tty not in ("??", "-") and pid not in stopped:
-            _, cw = await run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"], timeout=3)
-            d = next((l[1:] for l in cw.splitlines() if l.startswith("n")), "")
-            out.append({"tool": "codex", "pid": int(pid), "id": "", "dir": d, "name": "", "status": "", "since": 0})
+        if _is_codex_cmd(cmd) and tty not in ("??", "-") and pid not in stopped:
+            info = await codex_process_info(pid, cmd)
+            out.append({"tool": "codex", "pid": int(pid), "id": info["sid"] or "", "dir": info["cwd"],
+                        "name": "", "status": "", "since": 0})
     out.extend(a for a in (await _pi_processes(ps) or []) if not a["stopped"])
     for a in out:
         a["tty"] = ttys.get(str(a["pid"]), "")
@@ -969,13 +1042,46 @@ WIN_NO_PROXY = ("Remove-Item Env:HTTPS_PROXY, Env:HTTP_PROXY, Env:ALL_PROXY "
                 "-ErrorAction SilentlyContinue;")
 
 
+PROBE_URL = "https://api.anthropic.com/"     # any HTTP answer through the proxy = alive (404 here is fine)
+PROBE_TTL = 300                               # seconds a pick stays valid
+_AUTO: dict = {"t": 0.0, "name": None}
+
+
+def probe_proxy(url: str, timeout: float = 4.0) -> float | None:
+    """Seconds for an HTTPS answer through the proxy, None when it is dead."""
+    import subprocess
+    t = time.monotonic()
+    try:
+        r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-m", str(timeout), "-x", url, "-w", "%{http_code}",
+                            PROBE_URL], capture_output=True, text=True, timeout=timeout + 2)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return time.monotonic() - t if r.stdout.strip() not in ("", "000") else None
+
+
+def auto_proxy() -> str:
+    """The fastest live proxy from the config ("direct" when none answers); probed in parallel, kept PROBE_TTL s."""
+    if _AUTO["name"] and _AUTO["t"] and time.monotonic() - _AUTO["t"] < PROBE_TTL:  # t=0: no pick yet
+        return _AUTO["name"]
+    from concurrent.futures import ThreadPoolExecutor
+    proxies = [p for p in CFG.get("proxies") or [] if p.get("url") and p.get("name")]
+    with ThreadPoolExecutor(max(1, len(proxies))) as pool:
+        times = list(pool.map(lambda p: probe_proxy(p["url"]), proxies))
+    alive = sorted((t, p["name"]) for t, p in zip(times, proxies) if t is not None)
+    _AUTO.update(t=time.monotonic(), name=alive[0][1] if alive else "direct")
+    return _AUTO["name"]
+
+
 def proxy_prefix(name: str) -> str | None:
-    """Env prefix that runs a command through a proxy from the local config ("direct" = none).
+    """Env prefix that runs a command through a proxy from the local config ("direct" = none,
+    "auto" = the fastest one that answers right now).
     Optional comma-separated "no_proxy" hosts are passed in both environment variable cases.
     An optional per-proxy "tz" value (an IANA time zone such as America/New_York) is passed
     along so the agent's local time follows the proxy's exit point; "direct" keeps the
     machine's own time zone. Windows runs commands in PowerShell, so the prefix sets $env:
     variables instead."""
+    if name == "auto":
+        name = auto_proxy()
     if name == "direct":
         return WIN_NO_PROXY if IS_WIN else NO_PROXY_PREFIX
     p = next((p for p in CFG.get("proxies") or [] if p.get("url") and p.get("name") == name), None)
@@ -1159,6 +1265,7 @@ SAFE_SNAP = re.compile(r"^[\w .:-]{1,60}$")
 AUTO_PREFIX = "auto-"
 AUTO_KEEP = 20
 _LAST_AUTO = {"sig": None}
+_AUTO_ERR = {"n": 0}
 
 
 async def _pane_info(session) -> dict | None:
@@ -1167,6 +1274,9 @@ async def _pane_info(session) -> dict | None:
     agent = await session_agent(session)
     if agent and agent.get("cwd"):
         return {"cwd": agent["cwd"], "session_id": agent.get("sid"), "agent": "claude"}
+    codex = await session_codex(session)
+    if codex and codex.get("cwd"):
+        return {"cwd": codex["cwd"], "session_id": codex.get("sid"), "agent": "codex"}
     cwd = await session_cwd(session)
     if not cwd:
         return None
@@ -1256,20 +1366,35 @@ async def autosave_loop(app):
         if not CFG.get("autosave", True):
             continue
         try:
+            # a half-dead iTerm connection can hang an await forever: without a timeout the
+            # loop silently stops saving while the service still looks alive
             if IS_WIN:
-                tabs = await win_capture(False)
+                tabs = await asyncio.wait_for(win_capture(False), 90)
             else:
-                await app.async_refresh()
-                tabs = await capture_windows(app)
-        except Exception:  # noqa: BLE001
+                await asyncio.wait_for(app.async_refresh(), 30)
+                tabs = await asyncio.wait_for(capture_windows(app), 90)
+        except asyncio.TimeoutError:
+            _AUTO_ERR["n"] += 1
+            print(time.strftime("%H:%M:%S"), "autosave: the terminal did not answer in time", flush=True)
+            if _AUTO_ERR["n"] >= 3 and not IS_WIN:  # the iTerm API connection is stuck: let launchd restart us
+                print(time.strftime("%H:%M:%S"), "autosave: iTerm API stuck; exiting for launchd to restart", flush=True)
+                os._exit(1)
             continue
-        if not any(p.get("session_id") for t in tabs for p in t["panes"]):
+        except Exception as e:  # noqa: BLE001
+            print(time.strftime("%H:%M:%S"), "autosave: capture failed:", type(e).__name__, e, flush=True)
+            continue
+        _AUTO_ERR["n"] = 0
+        if not any(p.get("session_id") or p.get("agent") for t in tabs for p in t["panes"]):
             continue
         sig = json.dumps(tabs, sort_keys=True)
         if sig == _LAST_AUTO["sig"]:
             continue
+        try:
+            _write_snap(AUTO_PREFIX + time.strftime("%Y%m%d-%H%M"), tabs)
+        except OSError as e:
+            print(time.strftime("%H:%M:%S"), "autosave: write failed:", e, flush=True)
+            continue
         _LAST_AUTO["sig"] = sig
-        _write_snap(AUTO_PREFIX + time.strftime("%Y%m%d-%H%M"), tabs)
         autos = sorted(glob.glob(os.path.join(SNAP_DIR, AUTO_PREFIX + "*.json")), key=os.path.getmtime)
         for old in autos[:-AUTO_KEEP]:
             for f in (old, old + ".bak"):
@@ -1308,13 +1433,34 @@ async def snap_restore(name: str, skip: bool) -> str:
     # the TermDeck profile (if present) keeps claude from overwriting tab names
     profile = "TermDeck" if os.path.exists(os.path.expanduser(
         "~/Library/Application Support/iTerm2/DynamicProfiles/termdeck.json")) else None
-    win = None
+    async def new_tab(win):
+        """iTerm sometimes returns None (profile missing, app busy right after a restart):
+        retry once without the profile, then give up on this tab instead of failing the rest."""
+        for prof in (profile, None):
+            try:
+                if win is None:
+                    w = await iterm2.Window.async_create(conn, profile=prof)
+                    if w is None:
+                        await asyncio.sleep(0.5)
+                        await app.async_refresh()
+                        w = app.current_terminal_window
+                    if w is not None and w.current_tab is not None:
+                        return w, w.current_tab
+                else:
+                    t = await win.async_create_tab(profile=prof)
+                    if t is not None:
+                        return win, t
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.5)
+        return win, None
+
+    win, failed = None, 0
     for tab in tabs:
-        if win is None:
-            win = await iterm2.Window.async_create(conn, profile=profile)
-            t = win.current_tab
-        else:
-            t = await win.async_create_tab(profile=profile)
+        win, t = await new_tab(win)
+        if t is None or t.current_session is None:
+            failed += 1
+            continue
         first = t.current_session
         sessions = [first]
         for _ in tab.get("panes", [])[1:]:
@@ -1326,8 +1472,12 @@ async def snap_restore(name: str, skip: bool) -> str:
             cwd = pane.get("cwd") or ""
             cmd = f"cd {shlex.quote(cwd)}" if cwd and os.path.isdir(cwd) else ""
             sid = pane.get("session_id")
+            launch = None
             if sid and SAFE_ID.match(sid):
                 launch = agent_command(pane.get("agent") or "claude", sid, skip)
+            elif pane.get("agent") == "codex":  # codex that had not started a thread yet
+                launch = agent_command("codex", "", skip)
+            if launch:
                 cmd = (cmd + " && " if cmd else "") + launch
             if cmd:
                 await s.async_send_text(cmd + "\n")
@@ -1337,6 +1487,8 @@ async def snap_restore(name: str, skip: bool) -> str:
             pass
     if win:
         await win.async_activate()
+    if failed:
+        return f"ok, but iTerm did not open {failed} of {len(tabs)} tabs"
     return "ok"
 
 
@@ -1370,7 +1522,7 @@ def _save_network(new: dict, cfg: dict) -> str | None:
             name, url = str(px.get("name", "")).strip(), str(px.get("url", "")).strip()
             if not name and not url:
                 continue
-            if not name or name in seen or name == "direct":
+            if not name or name in seen or name in ("direct", "auto"):
                 return f"proxy name «{name}» is empty, taken or reserved"
             if "***" in url:  # untouched masked URL: keep the stored one
                 url = old.get(px.get("orig") or name, "")

@@ -1179,3 +1179,40 @@ def test_settings_save_keeps_proxy_timezone(t):
     assert _save(t, {"proxies": proxies}) == "ok"
     assert t.CFG["proxies"][0]["tz"] == "Asia/Almaty"
     assert "tz" not in t.CFG["proxies"][1]
+
+
+def test_scan_codex_hides_exec_runs(t):
+    p = _codex_session(t, "exec", [
+        {"type": "session_meta", "payload": {"id": "exec-1234", "cwd": "/tmp/b24-review.x",
+            "source": "exec", "originator": "codex_exec"}},
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "Review this MR"}}])
+    assert t._scan_codex(p) is None
+
+
+@pytest.mark.parametrize("etime,sec", [("00:07", 7), ("12:34", 754), ("01:02:03", 3723), ("2-00:00:01", 172801)])
+def test_etime_seconds(t, etime, sec):
+    assert t._etime_seconds(etime) == sec
+
+
+@pytest.mark.parametrize("cmd,ok", [
+    ("codex", True), ("/opt/homebrew/bin/codex --yolo", True), ("codex resume 01a2-x", True),
+    ("codex exec --skip-git-repo-check -", False), ("/x/codex app-server --listen stdio://", False),
+    ("vim codex.md", False)])
+def test_is_codex_cmd(t, cmd, ok):
+    assert t._is_codex_cmd(cmd) is ok
+
+
+def test_codex_thread_for_picks_newest_interactive_thread(t):
+    import sqlite3
+    os.makedirs(t.CODEX_DIR, exist_ok=True)
+    con = sqlite3.connect(os.path.join(t.CODEX_DIR, "state_5.sqlite"))
+    con.execute("CREATE TABLE threads (id TEXT, cwd TEXT, archived INT, source TEXT, updated_at INT)")
+    con.executemany("INSERT INTO threads VALUES (?,?,?,?,?)", [
+        ("old", "/w/r", 0, "cli", 100), ("tui", "/w/r", 0, "vscode", 500),
+        ("exec", "/w/r", 0, "exec", 900), ("other", "/w/x", 0, "cli", 950),
+        ("archived", "/w/r", 1, "cli", 990)])
+    con.commit()
+    con.close()
+    assert t._codex_thread_for("/w/r", 400) == "tui"
+    assert t._codex_thread_for("/w/r", 600) is None  # nothing touched since the process started
+    assert t._codex_thread_for("/w/nowhere", 0) is None

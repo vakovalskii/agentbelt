@@ -14,6 +14,8 @@ pre{margin:4px 10px 8px;font:11px/1.35 "SF Mono",Menlo,"Cascadia Mono",Consolas,
 #top{position:sticky;top:0;background:var(--bg);z-index:2}#net{max-height:45vh;overflow:auto}#end{position:fixed;right:10px;bottom:10px;width:28px;height:28px;border-radius:14px;background:#1f2a3a;color:var(--acc);display:flex;align-items:center;justify-content:center;cursor:pointer;border:1px solid var(--line)}
 #net summary{cursor:pointer;color:var(--mut);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;list-style:none}#net summary::-webkit-details-marker{display:none}
 #net table{border-collapse:collapse;width:100%;margin-top:4px}#net td{padding:1px 6px 1px 0;white-space:nowrap}#net td.n{max-width:130px;overflow:hidden;text-overflow:ellipsis}#net .warn{color:var(--warn)}#net .cur{color:var(--acc)}#net .lnk{cursor:pointer;color:var(--acc);font-size:11px}#net .lnk:hover{text-decoration:underline}#net td.act{text-align:right}
+@media (max-height:520px),(max-width:240px){#top{position:static}#net{max-height:none}}
+@media (max-width:240px){h3{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.it .t{display:none}.it .k{width:44px}}
 </style></head><body><div id="top"><details id="net" class="s"><summary>network</summary><div id="netb" class="mut">probing…</div></details><div id="hdr" class="s mut">loading…</div></div><div id="list"></div><div id="end" title="jump to latest" onclick="follow=true;sel=null;lastKey=null;tick();toEnd()">⬇</div>
 <script>
 const K={all:"all",bash:"bash",edit:"edits",read:"reads",search:"search",agent:"agents",web:"web",mcp:"mcp"};

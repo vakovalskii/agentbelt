@@ -182,6 +182,29 @@ def mask(s: str) -> str:
 
 # ─────────────── active iTerm pane ───────────────
 
+async def session_tty(session) -> str | None:
+    """Pane tty as `/dev/ttysNNN`. iTerm leaves the `tty` variable empty for panes it
+    restored after a restart, so fall back to the tty of the pane's process."""
+    try:
+        tty = await session.async_get_variable("tty")
+    except Exception:  # noqa: BLE001
+        tty = None
+    if tty:
+        return tty
+    for var in ("jobPid", "pid"):
+        try:
+            pid = await session.async_get_variable(var)
+        except Exception:  # noqa: BLE001
+            pid = None
+        if not pid:
+            continue
+        _, out = await run(["ps", "-o", "tty=", "-p", str(pid)], timeout=3)
+        name = out.strip()
+        if name.startswith("tty"):
+            return "/dev/" + name
+    return None
+
+
 async def session_cwd(session) -> str | None:
     """Pane directory: the `path` variable (shell integration), else the cwd of the
     foreground process, else the shell's cwd."""
@@ -208,10 +231,7 @@ async def session_cwd(session) -> str | None:
 async def session_agent(session) -> dict | None:
     """claude running in this pane: a process on its tty that has
     ~/.claude/sessions/<pid>.json (sessionId and cwd live there)."""
-    try:
-        tty = await session.async_get_variable("tty")
-    except Exception:  # noqa: BLE001
-        tty = None
+    tty = await session_tty(session)
     if not tty:
         return None
     _, out = await run(["ps", "-t", tty.replace("/dev/", ""), "-o", "pid="], timeout=3)
@@ -285,10 +305,7 @@ def _is_codex_cmd(cmd: str) -> bool:
 
 async def session_codex(session) -> dict | None:
     """Interactive codex running in this pane (process on the pane's tty)."""
-    try:
-        tty = await session.async_get_variable("tty")
-    except Exception:  # noqa: BLE001
-        tty = None
+    tty = await session_tty(session)
     if not tty:
         return None
     _, out = await run(["ps", "-t", tty.replace("/dev/", ""), "-o", "pid=,stat=,command="], timeout=3)
@@ -310,10 +327,7 @@ async def refresh_session(app, session_id: str | None):
         STATE["session_name"] = (await session.async_get_variable("name")) or session.name or ""
     except Exception:  # noqa: BLE001
         STATE["session_name"] = session.name or ""
-    try:
-        STATE["tty"] = os.path.basename((await session.async_get_variable("tty")) or "")
-    except Exception:  # noqa: BLE001
-        STATE["tty"] = ""
+    STATE["tty"] = os.path.basename((await session_tty(session)) or "")
     STATE["cwd"] = await session_cwd(session)
     STATE["agent"] = await session_agent(session)
 
@@ -1247,10 +1261,7 @@ async def focus_tty(tty: str) -> str:
     for w in app.terminal_windows:
         for t in w.tabs:
             for s in t.sessions:
-                try:
-                    st = await s.async_get_variable("tty")
-                except Exception:  # noqa: BLE001
-                    continue
+                st = await session_tty(s)
                 if st and st.endswith(tty):
                     await s.async_activate(select_tab=True, order_window_front=True)
                     await app.async_activate()

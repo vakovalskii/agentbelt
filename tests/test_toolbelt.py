@@ -1044,6 +1044,82 @@ def test_snapshots_list_and_backup(t):
     assert tab["detail"][0] == {"dir": "repo", "sid": "abcdef12", "agent": "claude", "title": "Fix login"}
 
 
+class _Split:
+    def __init__(self, vertical, children):
+        self.vertical, self.children = vertical, children
+
+
+class _Pane:
+    """A pane in a fake iTerm tab: splitting behaves like iTerm (a split in the same
+    direction joins the parent splitter right after this pane, otherwise nests)."""
+    n = 0
+
+    def __init__(self, tab):
+        _Pane.n += 1
+        self.session_id, self.tab = f"s{_Pane.n}", tab
+
+    async def async_split_pane(self, vertical=False, profile=None):
+        new = _Pane(self.tab)
+        parent = self.tab.parent_of(self)
+        if parent is not None and parent.vertical == vertical:
+            parent.children.insert(parent.children.index(self) + 1, new)
+        else:
+            node = _Split(vertical, [self, new])
+            if parent is None:
+                self.tab.root = node
+            else:
+                parent.children[parent.children.index(self)] = node
+        return new
+
+
+class _Tab:
+    def __init__(self):
+        self.root = None
+        first = _Pane(self)
+        self.root = _Split(False, [first])
+        self.first = first
+
+    def parent_of(self, pane, node=None):
+        node = node or self.root
+        for c in node.children:
+            if c is pane:
+                return node
+            if isinstance(c, _Split):
+                found = self.parent_of(pane, c)
+                if found:
+                    return found
+        return None
+
+
+@pytest.mark.parametrize("layout", [
+    {"v": True, "c": [{"v": False, "c": [0, 1]}, {"v": False, "c": [2, 3]}]},   # 2×2 grid
+    {"v": False, "c": [{"v": True, "c": [0, 1, 2]}, 3]},                       # 3 on top, 1 below
+    {"v": True, "c": [0, {"v": False, "c": [1, {"v": True, "c": [2, 3]}]}]},  # nested
+])
+def test_snapshot_layout_round_trip(t, layout):
+    tab = _Tab()
+    n = len(t._leaves(layout))
+    sessions = asyncio.run(t._build_splits(tab.first, {"layout": layout}, n, None))
+    assert all(sessions) and len({s.session_id for s in sessions}) == n
+    got: list = []
+    rebuilt = t._layout(tab.root, got)
+    # same shape and each saved pane landed in its own place
+    assert _relabel(rebuilt, got, sessions) == layout
+
+
+def _relabel(node, order, sessions):
+    if isinstance(node, int):
+        return sessions.index(order[node])
+    return {"v": node["v"], "c": [_relabel(c, order, sessions) for c in node["c"]]}
+
+
+def test_snapshot_without_layout_splits_in_a_row(t):
+    tab = _Tab()
+    sessions = asyncio.run(t._build_splits(tab.first, {"split": "horizontal", "layout": {"v": True, "c": [0, 0]}}, 3, None))
+    assert all(sessions)
+    assert tab.root.vertical is False and tab.root.children == sessions
+
+
 # ─────────────── HTTP ───────────────
 
 

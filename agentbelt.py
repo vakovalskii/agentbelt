@@ -1275,7 +1275,11 @@ SNAP_DIR = os.path.expanduser(os.getenv("ITERMSNAP_HOME", "~/.config/itermsnap")
 SAFE_SNAP = re.compile(r"^[\w .:-]{1,60}$")
 AUTO_PREFIX = "auto-"
 AUTO_KEEP = 20
-_LAST_AUTO = {"sig": None}
+_LAST_AUTO = {"sig": None, "checked": 0, "note": ""}
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
 _AUTO_ERR = {"n": 0}
 
 
@@ -1294,19 +1298,49 @@ async def _pane_info(session) -> dict | None:
     return {"cwd": cwd, "session_id": None, "agent": ""}
 
 
+def _layout(node, sessions: list):
+    """iTerm split tree → {"v": vertical, "c": [child | pane index]}; fills sessions in order."""
+    if not hasattr(node, "children"):
+        sessions.append(node)
+        return len(sessions) - 1
+    kids = [_layout(c, sessions) for c in node.children]
+    if len(kids) == 1:
+        return kids[0]
+    return {"v": bool(node.vertical), "c": kids}
+
+
+async def _window_frame(w) -> list | None:
+    try:
+        f = await w.async_get_frame()
+        return [round(f.origin.x), round(f.origin.y), round(f.size.width), round(f.size.height)]
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def capture_windows(app, only_current: bool = False) -> list:
-    """Windows → [{title, split, panes:[{cwd, session_id, agent}]}], TermDeck format.
+    """Windows → [{title, split, layout, frame, panes:[{cwd, session_id, agent, cols, rows}]}], TermDeck format.
+    layout is the split tree (pane indexes in leaves), so a 2×2 grid comes back as a 2×2 grid.
     only_current: only the window that has focus."""
     tabs = []
     wins = [app.current_terminal_window] if only_current else app.terminal_windows
     for w in [x for x in wins if x]:
+        frame = await _window_frame(w)
         for t in w.tabs:
-            panes = []
-            for sess in t.sessions:
-                info = await _pane_info(sess)
-                if info:
-                    panes.append(info)
-            if not panes:
+            sessions: list = []
+            try:
+                layout = _layout(t.root, sessions)
+            except Exception:  # noqa: BLE001
+                sessions, layout = list(t.sessions), None
+            panes, known = [], False
+            for sess in sessions:
+                info = await _pane_info(sess) or {"cwd": "", "session_id": None, "agent": ""}
+                known = known or bool(info["cwd"])
+                try:
+                    info["cols"], info["rows"] = sess.grid_size.width, sess.grid_size.height
+                except Exception:  # noqa: BLE001
+                    pass
+                panes.append(info)
+            if not known:
                 continue
             title = ""
             try:
@@ -1314,8 +1348,14 @@ async def capture_windows(app, only_current: bool = False) -> list:
             except Exception:  # noqa: BLE001
                 pass
             if not title:
-                title = os.path.basename(panes[0]["cwd"].rstrip("/")) or "~"
-            tabs.append({"title": title[:60], "split": "vertical", "panes": panes})
+                title = os.path.basename(next(p["cwd"] for p in panes if p["cwd"]).rstrip("/")) or "~"
+            tab = {"title": title[:60], "split": "vertical", "panes": panes}
+            if isinstance(layout, dict):
+                tab["split"] = "vertical" if layout["v"] else "horizontal"
+                tab["layout"] = layout
+            if frame:
+                tab["frame"] = frame
+            tabs.append(tab)
     return tabs
 
 
@@ -1386,26 +1426,33 @@ async def autosave_loop(app):
                 tabs = await asyncio.wait_for(capture_windows(app), 90)
         except asyncio.TimeoutError:
             _AUTO_ERR["n"] += 1
-            print(time.strftime("%H:%M:%S"), "autosave: the terminal did not answer in time", flush=True)
+            log("autosave: the terminal did not answer in time")
             if _AUTO_ERR["n"] >= 3 and not IS_WIN:  # the iTerm API connection is stuck: let launchd restart us
-                print(time.strftime("%H:%M:%S"), "autosave: iTerm API stuck; exiting for launchd to restart", flush=True)
+                log("autosave: iTerm API stuck; exiting for launchd to restart")
                 os._exit(1)
             continue
         except Exception as e:  # noqa: BLE001
-            print(time.strftime("%H:%M:%S"), "autosave: capture failed:", type(e).__name__, e, flush=True)
+            log("autosave: capture failed:", type(e).__name__, e)
             continue
         _AUTO_ERR["n"] = 0
+        _LAST_AUTO["checked"] = int(time.time() * 1000)
         if not any(p.get("session_id") or p.get("agent") for t in tabs for p in t["panes"]):
+            _LAST_AUTO["note"] = "no agents running"
             continue
-        sig = json.dumps(tabs, sort_keys=True)
+        # sizes and window position stay out of the signature: dragging a divider alone
+        # should not churn through the AUTO_KEEP snapshots
+        sig = json.dumps([[t.get("title"), t.get("layout"), [{k: p.get(k) for k in ("cwd", "session_id", "agent")}
+                                                             for p in t["panes"]]] for t in tabs], sort_keys=True)
         if sig == _LAST_AUTO["sig"]:
+            _LAST_AUTO["note"] = "no changes"
             continue
         try:
             _write_snap(AUTO_PREFIX + time.strftime("%Y%m%d-%H%M"), tabs)
         except OSError as e:
-            print(time.strftime("%H:%M:%S"), "autosave: write failed:", e, flush=True)
+            log("autosave: write failed:", e)
             continue
-        _LAST_AUTO["sig"] = sig
+        _LAST_AUTO["sig"], _LAST_AUTO["note"] = sig, "saved"
+        log("autosave: saved", sum(len(t["panes"]) for t in tabs), "panes")
         autos = sorted(glob.glob(os.path.join(SNAP_DIR, AUTO_PREFIX + "*.json")), key=os.path.getmtime)
         for old in autos[:-AUTO_KEEP]:
             for f in (old, old + ".bak"):
@@ -1427,6 +1474,77 @@ async def _wait_shell(app, session_id: str):
         except Exception:  # noqa: BLE001
             pass
     return app.get_session_by_id(session_id)
+
+
+def _valid_layout(node, n: int, seen: set) -> bool:
+    if isinstance(node, int) and not isinstance(node, bool):
+        if 0 <= node < n and node not in seen:
+            seen.add(node)
+            return True
+        return False
+    return (isinstance(node, dict) and isinstance(node.get("c"), list) and len(node["c"]) >= 2
+            and all(_valid_layout(c, n, seen) for c in node["c"]))
+
+
+async def _build_splits(first, tab: dict, n: int, profile) -> list:
+    """Recreate the tab's split tree from its first session; returns sessions by pane index.
+    Old snapshots without a tree (or with a broken one) split in a row, as before."""
+    layout = tab.get("layout")
+    if n < 2 or not _valid_layout(layout, n, set()) or len(_leaves(layout)) != n:
+        layout = {"v": tab.get("split") != "horizontal", "c": list(range(n))} if n > 1 else 0
+    out: list = [None] * n
+
+    async def build(node, sess):
+        if isinstance(node, int):
+            out[node] = sess
+            return
+        parts = [sess]
+        for _ in node["c"][1:]:
+            nxt = None
+            if parts[-1] is not None:
+                try:
+                    # splitting the newest pane keeps the children in their saved order
+                    nxt = await parts[-1].async_split_pane(vertical=bool(node.get("v")), profile=profile)
+                except Exception:  # noqa: BLE001
+                    nxt = None
+            parts.append(nxt)
+        for child, s in zip(node["c"], parts):
+            await build(child, s)
+
+    await build(layout, first)
+    return out
+
+
+def _leaves(node) -> list:
+    return [node] if isinstance(node, int) else [x for c in node.get("c", []) for x in _leaves(c)]
+
+
+async def _set_frame(win, frame: list) -> bool:
+    try:
+        x, y, w, h = (float(v) for v in frame[:4])
+        await win.async_set_frame(iterm2.Frame(iterm2.Point(x, y), iterm2.Size(w, h)))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _apply_sizes(app, tab_id: str, sessions: list, panes: list):
+    """Saved pane sizes in cells; iTerm fits them into the window as best it can."""
+    if len(panes) < 2 or not all(p.get("cols") and p.get("rows") for p in panes):
+        return
+    try:
+        await app.async_refresh()
+        tab = app.get_tab_by_id(tab_id)
+        if tab is None:
+            return
+        live = {s.session_id: s for s in tab.sessions}
+        for sess, pane in zip(sessions, panes):
+            s = sess and live.get(sess.session_id)
+            if s:
+                s.preferred_size = iterm2.Size(int(pane["cols"]), int(pane["rows"]))
+        await tab.async_update_layout()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 async def snap_restore(name: str, skip: bool) -> str:
@@ -1466,17 +1584,20 @@ async def snap_restore(name: str, skip: bool) -> str:
             await asyncio.sleep(0.5)
         return win, None
 
-    win, failed = None, 0
+    win, failed, framed = None, 0, False
     for tab in tabs:
         win, t = await new_tab(win)
         if t is None or t.current_session is None:
             failed += 1
             continue
-        first = t.current_session
-        sessions = [first]
-        for _ in tab.get("panes", [])[1:]:
-            sessions.append(await sessions[-1].async_split_pane(vertical=tab.get("split") != "horizontal", profile=profile))
-        for sess, pane in zip(sessions, tab.get("panes", [])):
+        if win is not None and not framed and tab.get("frame"):
+            framed = await _set_frame(win, tab["frame"])
+        panes = tab.get("panes", [])
+        sessions = await _build_splits(t.current_session, tab, len(panes), profile)
+        await _apply_sizes(app, t.tab_id, sessions, panes)
+        for sess, pane in zip(sessions, panes):
+            if sess is None:
+                continue
             s = await _wait_shell(app, sess.session_id)
             if not s:
                 continue
@@ -1848,7 +1969,8 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         elif u.path == "/sessions/state":
             out = json.dumps(await sessions_state(), ensure_ascii=False).encode()
         elif u.path == "/snaps/state":
-            out = json.dumps({"v": BOOT, "snaps": snap_list(), "autosave": bool(CFG.get("autosave", True))},
+            out = json.dumps({"v": BOOT, "snaps": snap_list(), "autosave": bool(CFG.get("autosave", True)),
+                              "checked": _LAST_AUTO["checked"], "note": _LAST_AUTO["note"]},
                              ensure_ascii=False).encode()
         elif u.path == "/settings/state":
             out = json.dumps(settings_state(), ensure_ascii=False).encode()
@@ -1886,7 +2008,7 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
                 res = await open_agent(qs)
             except Exception as ex:  # noqa: BLE001
                 res = f"error: {type(ex).__name__}: {ex}"
-            print(time.strftime("%H:%M:%S"), "open", qs.get("tool"), qs.get("id") or "(new)", "->", res, flush=True)
+            log("open", qs.get("tool"), qs.get("id") or "(new)", "->", res)
             out, ctype = res.encode(), "text/plain; charset=utf-8"
         elif u.path == "/sessions/focus":
             tty = qs.get("tty", "")
@@ -1901,7 +2023,7 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
                              else snap_restore(qs.get("name", ""), qs.get("skip") == "1"))
             except Exception as ex:  # noqa: BLE001
                 res = f"error: {type(ex).__name__}: {ex}"
-            print(time.strftime("%H:%M:%S"), u.path, qs.get("name"), "->", res, flush=True)
+            log(u.path, qs.get("name"), "->", res)
             out, ctype = res.encode(), "text/plain; charset=utf-8"
         elif u.path == "/settings/save":
             res = settings_save(body)
@@ -1953,24 +2075,27 @@ async def iterm_session(connection):
     port = int(CFG.get("port", 47811))
     CONN["c"] = connection
     app = await iterm2.async_get_app(connection)
-    pre = CFG.get("title_prefix", "")
-    for key, title, path in TABS:
-        if CFG["tabs"].get(key, True):
-            await iterm2.tool.async_register_web_view_tool(
-                # identifiers keep the pre-rename prefix: iTerm remembers ticked tabs by them
-                connection, pre + title, f"dev.iterm-toolbelt.{key}", False, f"http://127.0.0.1:{port}{path}")
-    w = app.current_terminal_window
-    if w and w.current_tab and w.current_tab.current_session:
-        await refresh_session(app, w.current_tab.current_session.session_id)
-    await ensure_toolbelt(app, connection)
 
     async def poll():
         # the pane directory changes without a focus change too (cd, new worktree, agent start)
         while True:
             await asyncio.sleep(5)
             await refresh_session(app, STATE["session_id"])
-    tasks = [asyncio.create_task(poll()), asyncio.create_task(autosave_loop(app))]
+    # autosave starts before the panel setup: if iTerm stalls on registering tabs after a
+    # sleep or restart, snapshots must still go on (and their watchdog restarts us)
+    tasks = [asyncio.create_task(autosave_loop(app))]
     try:
+        pre = CFG.get("title_prefix", "")
+        for key, title, path in TABS:
+            if CFG["tabs"].get(key, True):
+                await iterm2.tool.async_register_web_view_tool(
+                    # identifiers keep the pre-rename prefix: iTerm remembers ticked tabs by them
+                    connection, pre + title, f"dev.iterm-toolbelt.{key}", False, f"http://127.0.0.1:{port}{path}")
+        w = app.current_terminal_window
+        if w and w.current_tab and w.current_tab.current_session:
+            await refresh_session(app, w.current_tab.current_session.session_id)
+        await ensure_toolbelt(app, connection)
+        tasks.append(asyncio.create_task(poll()))
         async with iterm2.FocusMonitor(connection) as mon:
             while True:
                 upd = await mon.async_get_next_update()
@@ -2001,7 +2126,7 @@ async def main(connection):
     try:
         done, _ = await asyncio.wait((session, closed), return_when=asyncio.FIRST_COMPLETED)
         if closed in done:
-            print(time.strftime("%H:%M:%S"), "iTerm connection closed; exiting for launchd to restart", flush=True)
+            log("iTerm connection closed; exiting for launchd to restart")
         else:
             session.result()
     finally:
@@ -2070,14 +2195,14 @@ async def win_restore(tabs: list, skip: bool) -> str:
 async def win_main():
     port = int(CFG.get("port", 47811))
     server = await asyncio.start_server(handle, "127.0.0.1", port)
-    print(time.strftime("%H:%M:%S"), f"agentbelt on http://127.0.0.1:{port}/belt (WezTerm)", flush=True)
+    log(f"agentbelt on http://127.0.0.1:{port}/belt (WezTerm)")
     autosave = asyncio.create_task(autosave_loop(None))
     try:
         while True:
             try:
                 await win_refresh()
             except Exception as ex:  # noqa: BLE001
-                print(time.strftime("%H:%M:%S"), "refresh:", type(ex).__name__, ex, flush=True)
+                log("refresh:", type(ex).__name__, ex)
             await asyncio.sleep(1.5)
     finally:
         autosave.cancel()

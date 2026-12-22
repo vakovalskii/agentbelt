@@ -11,10 +11,10 @@
 .bash{color:#e3b341}.edit{color:#56d364}.read{color:#79c0ff}.search{color:#d2a8ff}.agent{color:#ff7b72}.web{color:#39c5cf}.mcp{color:#a5d6ff}.other{color:var(--mut)}
 pre{margin:4px 10px 8px;font:11px/1.35 "SF Mono",Menlo,"Cascadia Mono",Consolas,monospace;white-space:pre-wrap;word-break:break-all;max-height:50vh;overflow:auto;background:#0e1013;padding:6px;border-radius:4px}
 .add{color:var(--ok)}.del{color:var(--bad)}.hunk{color:var(--acc)}
-#top{position:sticky;top:0;background:var(--bg);z-index:2}#net{max-height:45vh;overflow:auto}#end{position:fixed;right:10px;bottom:10px;width:28px;height:28px;border-radius:14px;background:#1f2a3a;color:var(--acc);display:flex;align-items:center;justify-content:center;cursor:pointer;border:1px solid var(--line)}
+#top{position:sticky;top:0;background:var(--bg);z-index:2;box-shadow:0 3px 8px rgba(0,0,0,.45)}#netb{max-height:30vh;overflow:auto}#hdr{background:#1a1e24;border-top:2px solid #3a414c;border-bottom:2px solid #3a414c}#end{position:fixed;right:10px;bottom:10px;width:28px;height:28px;border-radius:14px;background:#1f2a3a;color:var(--acc);display:flex;align-items:center;justify-content:center;cursor:pointer;border:1px solid var(--line)}
 #net summary{cursor:pointer;color:var(--mut);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;list-style:none}#net summary::-webkit-details-marker{display:none}
 #net table{border-collapse:collapse;width:100%;margin-top:4px}#net td{padding:1px 6px 1px 0;white-space:nowrap}#net td.n{max-width:130px;overflow:hidden;text-overflow:ellipsis}#net .warn{color:var(--warn)}#net .cur{color:var(--acc)}#net .lnk{cursor:pointer;color:var(--acc);font-size:11px}#net .lnk:hover{text-decoration:underline}#net td.act{text-align:right}
-@media (max-height:520px),(max-width:240px){#top{position:static}#net{max-height:none}}
+@media (max-height:520px),(max-width:240px){#netb{max-height:22vh}}
 @media (max-width:240px){h3{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.it .t{display:none}.it .k{width:44px}}
 </style></head><body><div id="top"><details id="net" class="s"><summary>network</summary><div id="netb" class="mut">probing…</div></details><div id="hdr" class="s mut">loading…</div></div><div id="list"></div><div id="end" title="jump to latest" onclick="follow=true;sel=null;lastKey=null;tick();toEnd()">⬇</div>
 <script>
@@ -66,7 +66,7 @@ async function net(){try{const d=await (await fetch("/net/state")).json();const 
     h+=`</table>`;
     const kn=d.keenetic;
     if(kn&&kn.error){h+=`<div class="mut">router: ${e(kn.error)}</div>`}
-    else if(kn&&kn.tunnels){const ago=x=>x===null?"—":x<120?x+"s":Math.round(x/60)+"m";const mb=b=>b==null?"":(b/1048576).toFixed(b>1048576*10?0:1)+"M";
+    else if(kn&&kn.tunnels){const ago=x=>x===null||x>31536000?"—":x<120?x+"s":Math.round(x/60)+"m";const mb=b=>b==null?"":(b/1048576).toFixed(b>1048576*10?0:1)+"M";
       h+=`<table><tr class="mut"><td>tunnel</td><td>check</td><td>handshake</td><td>rx/tx</td></tr>`;
       for(const t of kn.tunnels){const st=!t.up||t.check==="fail"?"bad":t.check==="pass"?"ok":"warn";
         h+=`<tr><td class="n" title="${e(t.iface)}"><span class="${st}">●</span> ${e(t.desc||t.iface)}</td><td class="${st}">${t.up?e(t.check||"on"):"down"}</td><td>${ago(t.handshake)}</td><td class="mut">${mb(t.rx)}/${mb(t.tx)}</td></tr>`}
